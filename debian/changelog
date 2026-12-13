@@ -1,0 +1,18 @@
+ctf-notifier (0.2.0-1) kali; urgency=medium
+
+  * GUI redesign: header stat cards, filter chips, detail panel with
+    countdown, debounced search, empty states and per-tab sorting.
+  * Community tab with RSS/Atom news feeds and the CTFtime RSS fallback.
+  * Page watchers now key on newly-appearing trigger keywords instead of
+    raw page changes; expanded sites/watch list.
+  * Polished tray icon/menu and installer (Debian + Arch detection).
+
+ -- s-b-repo <s-b-repo@users.noreply.github.com>  Sun, 13 Dec 2026 17:44:00 +0200
+
+ctf-notifier (1.0.0-1) kali; urgency=medium
+
+  * Release packaging for Kali Linux and Arch Linux.
+  * Add Debian control/rules metadata and Arch PKGBUILD/install files.
+  * Add system launcher, menu entry, icon and systemd user service.
+
+ -- s-b-repo <s-b-repo@users.noreply.github.com>  Tue, 04 Nov 2026 15:30:00 +0000

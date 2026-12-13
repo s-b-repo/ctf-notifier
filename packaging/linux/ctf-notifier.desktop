@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=CTF Notifier
+GenericName=CTF Browser
+Comment=Browse active CTFs worldwide and get reward alerts
+Exec=/usr/bin/ctf-notifier --gui
+Icon=ctf-notifier
+Terminal=false
+Categories=Network;Security;
+Keywords=CTF;security;hacking;OSCP;capture the flag;
+StartupNotify=true

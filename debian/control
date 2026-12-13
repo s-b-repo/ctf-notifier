@@ -1,0 +1,28 @@
+Source: ctf-notifier
+Section: net
+Priority: optional
+Maintainer: s-b-repo <s-b-repo@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), python3, python3-pil
+Standards-Version: 4.7.0
+Homepage: https://github.com/s-b-repo/ctf-notifier
+Rules-Requires-Root: binary-targets
+
+Package: ctf-notifier
+Architecture: all
+Depends: ${misc:Depends},
+         python3,
+         python3-requests,
+         python3-pil,
+         python3-pystray,
+         python3-gi,
+         gir1.2-ayatanaappindicator3-0.1,
+         libnotify-bin,
+         python3-tk
+Recommends: desktop-file-utils
+Description: system-tray notifier and browser for reward CTFs
+ CTF Notifier polls CTFtime and other CTF sources, alerts on competitions with
+ prizes/vouchers/certificates, and provides a full GUI browser for active,
+ archived and community CTF information.
+ .
+ It runs headless when no tray backend is available, so desktop notifications
+ continue to work even without an AppIndicator backend.

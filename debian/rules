@@ -1,0 +1,35 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	python3 make_icon.py
+	desktop-file-validate packaging/linux/ctf-notifier.desktop || true
+
+override_dh_auto_install:
+	install -Dm0755 ctf_notifier.py \
+		debian/ctf-notifier/usr/share/ctf-notifier/ctf_notifier.py
+	install -Dm0755 make_icon.py \
+		debian/ctf-notifier/usr/share/ctf-notifier/make_icon.py
+	install -Dm0644 icon.png \
+		debian/ctf-notifier/usr/share/ctf-notifier/icon.png
+	install -Dm0644 icon.png \
+		debian/ctf-notifier/usr/share/icons/hicolor/256x256/apps/ctf-notifier.png
+	install -Dm0644 icon.png \
+		debian/ctf-notifier/usr/share/pixmaps/ctf-notifier.png
+
+	install -Dm0755 packaging/linux/ctf-notifier.launcher \
+		debian/ctf-notifier/usr/bin/ctf-notifier
+	install -Dm0644 packaging/linux/ctf-notifier.desktop \
+		debian/ctf-notifier/usr/share/applications/ctf-notifier.desktop
+	install -Dm0644 packaging/linux/ctf-notifier.service \
+		debian/ctf-notifier/usr/lib/systemd/user/ctf-notifier.service
+
+	install -Dm0644 README.md \
+		debian/ctf-notifier/usr/share/doc/ctf-notifier/README.md
+	install -Dm0644 LICENSE \
+		debian/ctf-notifier/usr/share/doc/ctf-notifier/copyright
+
+override_dh_installsystemduser:
+	dh_installsystemduser --no-enable --no-start --no-restart-on-upgrade

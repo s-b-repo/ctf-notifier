@@ -8,7 +8,8 @@ __pycache__/
 
 # Generated at install/runtime
 icon.png
-ctf-notifier.desktop
+/ctf-notifier.desktop
+.tray-launcher.sh
 *.log
 
 # Editor/OS cruft
@@ -16,3 +17,25 @@ ctf-notifier.desktop
 *.kate-swp
 .idea/
 .vscode/
+
+# Tool caches
+.ruff_cache/
+.pytest_cache/
+
+# Debian/Kali package build artifacts
+debian/.debhelper
+debian/ctf-notifier
+debian/debhelper-build-stamp
+debian/files
+debian/*.substvars
+debian/*.debhelper.log
+*.deb
+*.buildinfo
+*.changes
+
+# Arch package build artifacts
+src/
+pkg/
+ctf-notifier-*.pkg.tar.zst
+ctf-notifier-*.src.tar.gz
+ctf-notifier-*.log

@@ -1,0 +1,12 @@
+[Unit]
+Description=CTF Notifier background tray notifier
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ctf-notifier
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=default.target

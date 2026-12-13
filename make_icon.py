@@ -28,7 +28,10 @@ def main() -> None:
             font = ImageFont.truetype(path, 70)
             break
     if font is None:
-        font = ImageFont.load_default()
+        try:
+            font = ImageFont.load_default(size=70)
+        except TypeError:  # Pillow < 10.1 has no size argument
+            font = ImageFont.load_default()
 
     text = "CTF"
     tb = d.textbbox((0, 0), text, font=font)

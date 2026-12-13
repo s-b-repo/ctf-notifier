@@ -2,35 +2,119 @@
 # Installer for CTF Notifier: sets up a venv, installs deps, and registers a
 # boot/login autostart entry (XDG autostart .desktop) so it launches in the
 # system tray each time you log in.
+#
+# Supported distributions:
+#   - Debian / Kali Linux (apt-get)
+#   - Arch Linux          (pacman)
+# Other distributions can still use the installer, but system packages must be
+# installed manually.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="$DIR/.venv/bin/python"
 PIP="$DIR/.venv/bin/pip"
 
-echo "==> CTF Notifier install (dir: $DIR)"
+# Escape a string for a double-quoted Exec= field in a .desktop file.
+desktop_escape() {
+  printf '%s' "$1" | sed 's/[\\"`$]/\\&/g; s/%/%%/g'
+}
 
-# ---- system deps (best effort; needs sudo) ---------------------------------
-# notify-send  -> libnotify-bin
-# tray backend -> ayatana appindicator + PyGObject (so pystray can show a tray
+detect_package_manager() {
+  if command -v apt-get >/dev/null 2>&1; then
+    echo apt
+  elif command -v pacman >/dev/null 2>&1; then
+    echo pacman
+  else
+    echo none
+  fi
+}
+
+PKG_MANAGER="$(detect_package_manager)"
+SUDO=()
+if [ "$(id -u)" != "0" ] && sudo -n true 2>/dev/null; then
+  SUDO=(sudo)
+fi
+
+echo "==> CTF Notifier install (dir: $DIR)"
+echo "==> Detected package manager: $PKG_MANAGER"
+
+# ---- system deps (best effort; may need sudo) ---------------------------------
+# notify-send  -> libnotify-bin / libnotify
+# tray backend -> AppIndicator typelibs + PyGObject (so pystray can show a tray
 #                 icon under XFCE/GNOME/KDE). Without these it still runs
 #                 headless and notifications work; you just get no tray icon.
-if command -v apt-get >/dev/null 2>&1; then
-  echo "==> Installing system packages (libnotify-bin, appindicator, PyGObject)..."
-  if sudo -n true 2>/dev/null || [ "$(id -u)" = "0" ]; then
-    sudo apt-get update -qq || true
-    sudo apt-get install -y libnotify-bin python3-tk python3-gi gir1.2-ayatanaappindicator3-0.1 \
-      || sudo apt-get install -y libnotify-bin python3-tk python3-gi gir1.2-appindicator3-0.1 \
-      || echo "    (some tray packages not found — headless/notification mode will still work)"
+if [ "$PKG_MANAGER" = apt ]; then
+  echo "==> Installing system packages (libnotify-bin, AppIndicator, PyGObject, venv)..."
+  APT_PKGS=(
+    libnotify-bin
+    python3-venv
+    python3-pip
+    python3-tk
+    python3-gi
+    gir1.2-ayatanaappindicator3-0.1
+  )
+  if [ "${#SUDO[@]}" -gt 0 ]; then
+    "${SUDO[@]}" apt-get update -qq || true
+    if "${SUDO[@]}" apt-get install -y "${APT_PKGS[@]}"; then
+      :
+    elif "${SUDO[@]}" apt-get install -y \
+      libnotify-bin python3-venv python3-pip python3-tk python3-gi \
+      gir1.2-appindicator3-0.1; then
+      :
+    else
+      echo "    (some Debian/Kali packages were unavailable — headless/notification mode still works)"
+    fi
   else
     echo "    Skipping (no passwordless sudo). To enable the tray icon + GUI, run:"
-    echo "      sudo apt-get install -y libnotify-bin python3-tk python3-gi gir1.2-ayatanaappindicator3-0.1"
+    echo "      sudo apt-get install -y libnotify-bin python3-venv python3-pip python3-tk python3-gi gir1.2-ayatanaappindicator3-0.1"
   fi
+elif [ "$PKG_MANAGER" = pacman ]; then
+  echo "==> Installing system packages (libnotify, libappindicator, PyGObject, Python deps)..."
+  PACMAN_PKGS=(
+    libnotify
+    python
+    python-requests
+    python-pillow
+    python-pystray
+    python-pip
+    tk
+    python-gobject
+    python-xlib
+    libappindicator-gtk3
+  )
+  if [ "${#SUDO[@]}" -gt 0 ]; then
+    if "${SUDO[@]}" pacman -S --needed --noconfirm "${PACMAN_PKGS[@]}"; then
+      :
+    else
+      # Some mirrors/toolchains expose the old AppIndicator provider name.
+      PACMAN_PKGS=("${PACMAN_PKGS[@]/libappindicator-gtk3/libappindicator}")
+      if "${SUDO[@]}" pacman -S --needed --noconfirm "${PACMAN_PKGS[@]}"; then
+        :
+      else
+        echo "    (some Arch packages were unavailable — headless/notification mode still works)"
+      fi
+    fi
+  else
+    echo "    Skipping (no passwordless sudo). To enable the tray icon + GUI, run:"
+    echo "      sudo pacman -S --needed --noconfirm libnotify python python-requests python-pillow python-pystray python-pip tk python-gobject python-xlib libappindicator-gtk3"
+  fi
+else
+  echo "    Could not detect apt-get or pacman."
+  echo "    Install equivalents manually:"
+  echo "      libnotify, Python venv/pip, Tk, PyGObject, AppIndicator, Requests, Pillow, pystray"
 fi
 
 # ---- python venv -----------------------------------------------------------
 echo "==> Creating virtualenv with system site-packages (so PyGObject is visible)..."
-python3 -m venv --system-site-packages "$DIR/.venv"
+if ! python3 -m venv --system-site-packages "$DIR/.venv"; then
+  echo "ERROR: could not create a virtualenv." >&2
+  if [ "$PKG_MANAGER" = pacman ]; then
+    echo "       Install the Python package group, e.g. sudo pacman -S python python-pip" >&2
+  else
+    echo "       Install python3-venv (e.g. sudo apt-get install -y python3-venv python3-pip)" >&2
+  fi
+  exit 1
+fi
 "$PIP" install -q --upgrade pip
 "$PIP" install -q -r "$DIR/requirements.txt"
 
@@ -39,6 +123,9 @@ echo "==> Generating app icon..."
 "$PY" "$DIR/make_icon.py" || echo "    (icon generation skipped — Pillow missing)"
 ICON="$DIR/icon.png"
 [ -f "$ICON" ] || ICON="dialog-information"
+
+EXEC_PY="$(desktop_escape "$PY")"
+EXEC_SCRIPT="$(desktop_escape "$DIR/ctf_notifier.py")"
 
 # ---- application launcher (Applications menu) ------------------------------
 APPS="$HOME/.local/share/applications"
@@ -51,7 +138,7 @@ Version=1.0
 Name=CTF Notifier
 GenericName=CTF Browser
 Comment=Browse active CTFs worldwide and get reward alerts
-Exec="$PY" "$DIR/ctf_notifier.py" --gui
+Exec="$EXEC_PY" "$EXEC_SCRIPT" --gui
 Icon=$ICON
 Terminal=false
 Categories=Network;Security;
@@ -75,14 +162,26 @@ gio set "$DESK_ICON" metadata::xfce-exe-checksum "$(sha256sum "$DESK_ICON" | cut
 echo "==> Desktop icon placed: $DESK_ICON"
 
 # ---- autostart entry (background notifier in the tray) ---------------------
+# Use a generated launcher script instead of a shell command in Exec=: the
+# desktop-entry format has its own quoting rules and rejects raw single quotes
+# and unquoted semicolons (which the old `sh -c '...'` line contained).
 AUTODIR="$HOME/.config/autostart"
 mkdir -p "$AUTODIR"
+TRAY_LAUNCHER="$DIR/.tray-launcher.sh"
+{
+  printf '#!/usr/bin/env bash\n'
+  printf '# Generated by install.sh - waits for the desktop session, then starts.\n'
+  printf 'sleep 15\n'
+  printf 'exec %q %q\n' "$PY" "$DIR/ctf_notifier.py"
+} > "$TRAY_LAUNCHER"
+chmod +x "$TRAY_LAUNCHER"
+EXEC_TRAY="$(desktop_escape "$TRAY_LAUNCHER")"
 cat > "$AUTODIR/ctf-notifier.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=CTF Notifier (background)
 Comment=Tray notifier for CTFs with rewards (prizes / vouchers / cert bundles)
-Exec=sh -c 'sleep 15; exec "$PY" "$DIR/ctf_notifier.py"'
+Exec="$EXEC_TRAY"
 Icon=$ICON
 Terminal=false
 X-GNOME-Autostart-enabled=true
@@ -97,6 +196,6 @@ echo "    Applications menu (Network/Security), to open the browser window."
 echo "  - The background tray notifier also auto-starts at your next login."
 echo
 echo "Manual commands if you want them:"
-echo "  - Browse CTFs (window):  $PY $DIR/ctf_notifier.py --gui"
-echo "  - Test a notification:   $PY $DIR/ctf_notifier.py --test-notify"
-echo "  - Start tray now:        $PY $DIR/ctf_notifier.py &"
+echo "  - Browse CTFs (window):  \"$PY\" \"$DIR/ctf_notifier.py\" --gui"
+echo "  - Test a notification:   \"$PY\" \"$DIR/ctf_notifier.py\" --test-notify"
+echo "  - Start tray now:        \"$PY\" \"$DIR/ctf_notifier.py\" &"

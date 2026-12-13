@@ -1,0 +1,3 @@
+#!/bin/sh
+# Launch CTF Notifier from the installed system location.
+exec /usr/bin/env python3 /usr/share/ctf-notifier/ctf_notifier.py "$@"
