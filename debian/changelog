@@ -1,4 +1,4 @@
-ctf-notifier (0.2.0-1) kali; urgency=medium
+ctf-notifier (0.2.3-1) kali; urgency=medium
 
   * GUI redesign: header stat cards, filter chips, detail panel with
     countdown, debounced search, empty states and per-tab sorting.
