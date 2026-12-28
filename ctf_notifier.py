@@ -37,6 +37,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -48,7 +49,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -224,6 +225,10 @@ CTFTIME_LIST_URL = "https://ctftime.org/event/list/upcoming"
 LATEST_EVENTS: list[dict] = []   # for the tray menu (sorted, soonest first)
 STOP = threading.Event()         # set to shut the poll loop down
 WAKE = threading.Event()         # set by "Check now" to poll immediately
+POLL_LOCK = threading.Lock()     # guards polls, state writes and LATEST_EVENTS
+_ACTIVE_ICON = None              # active tray icon, if any (for SIGTERM)
+_GUI_PROCS: list[subprocess.Popen] = []
+_SENT_NOTIFY_IDS: list[int] = []
 
 log = logging.getLogger("ctf-notifier")
 
@@ -297,14 +302,52 @@ def now_utc() -> datetime:
 def parse_iso(value: str | None) -> datetime | None:
     if not value:
         return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
     try:
-        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(text)
     except (TypeError, ValueError):
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     # Normalise everything to UTC so "UTC" labels are always accurate.
     return dt.astimezone(timezone.utc)
+
+
+def is_safe_url(url: str | None) -> bool:
+    if not url:
+        return False
+    text = str(url).strip()
+    if not text:
+        return False
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+
+
+def normalize_url(value: str | None, fallback: str = "") -> str:
+    if value is not None:
+        text = str(value).strip()
+        if is_safe_url(text):
+            return text
+    if fallback:
+        fb = str(fallback).strip()
+        if is_safe_url(fb):
+            return fb
+    return ""
+
+
+def safe_open_url(url: str | None) -> bool:
+    clean = normalize_url(url)
+    if not clean:
+        log.warning("refusing to open unsafe or invalid URL: %r", url)
+        return False
+    return bool(webbrowser.open(clean))
 
 
 def format_utc(dt: datetime, include_tz: bool = True) -> str:
@@ -334,14 +377,22 @@ def humanize_delta(target: datetime, ref: datetime) -> str:
     return f"{out} ago" if past else f"in {out}"
 
 
+_SCRIPT_STYLE_RE = re.compile(
+    r"<(script|style|noscript)\b[^>]*>.*?</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
+_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 
 
 def strip_html(text: str) -> str:
-    text = _TAG_RE.sub(" ", str(text or ""))
-    text = html.unescape(text)
-    return _WS_RE.sub(" ", text).strip()
+    raw = str(text or "")
+    raw = _SCRIPT_STYLE_RE.sub(" ", raw)
+    raw = _COMMENT_RE.sub(" ", raw)
+    raw = _TAG_RE.sub(" ", raw)
+    raw = html.unescape(raw)
+    return _WS_RE.sub(" ", raw).strip()
 
 
 _KEYWORD_RE_CACHE: dict[str, re.Pattern] = {}
@@ -385,10 +436,19 @@ def _local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1].lower()
 
 
-def _child_text(node, names: set[str]) -> str:
+def _child_text(node, names) -> str:
+    # Accept an ordered tuple/list (checked in priority order) or a set.
+    if isinstance(names, (tuple, list)):
+        for target in names:
+            for child in node:
+                if _local_name(child.tag) == target:
+                    text = " ".join("".join(child.itertext()).split())
+                    if text:
+                        return text
+        return ""
     for child in node:
         if _local_name(child.tag) in names:
-            text = " ".join((child.text or "").split())
+            text = " ".join("".join(child.itertext()).split())
             if text:
                 return text
     return ""
@@ -414,7 +474,7 @@ def _parse_feed_date(value: str) -> datetime | None:
         return None
     try:
         dt = parsedate_to_datetime(value)
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError, IndexError):
         dt = None
     if dt is None:
         return parse_iso(value)
@@ -449,6 +509,35 @@ def _as_bool(value, default: bool = False) -> bool:
     return default
 
 
+def _read_limited_bytes(resp, max_bytes: int) -> bytes | None:
+    """Read an HTTP response body up to max_bytes, returning None if exceeded."""
+    headers = getattr(resp, "headers", None) or {}
+    raw_len = headers.get("Content-Length") if hasattr(headers, "get") else None
+    if raw_len is not None:
+        try:
+            if int(raw_len) > max_bytes:
+                return None
+        except (TypeError, ValueError):
+            log.debug("ignoring invalid Content-Length header %r", raw_len)
+    if hasattr(resp, "iter_content"):
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    content = getattr(resp, "content", b"")
+    if isinstance(content, str):
+        content = content.encode("utf-8", errors="replace")
+    if len(content) > max_bytes:
+        return None
+    return content
+
+
 def _fetch_xml(url: str) -> ET.Element | None:
     try:
         resp = requests.get(
@@ -459,17 +548,23 @@ def _fetch_xml(url: str) -> ET.Element | None:
                            "application/xml, text/xml;q=0.9, */*;q=0.1"),
             },
             timeout=25,
+            stream=True,
         )
     except requests.RequestException as exc:
         log.warning("feed request failed (%s): %s", url, exc)
         return None
-    if resp.status_code != 200:
-        log.warning("feed HTTP %s for %s", resp.status_code, url)
-        return None
-    content = resp.content
-    if len(content) > 3_000_000:
-        log.warning("feed too large (%d bytes), skipped: %s", len(content), url)
-        return None
+    try:
+        if resp.status_code != 200:
+            log.warning("feed HTTP %s for %s", resp.status_code, url)
+            return None
+        content = _read_limited_bytes(resp, 3_000_000)
+        if content is None:
+            log.warning("feed too large (>3MB), skipped: %s", url)
+            return None
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
     try:
         return ET.fromstring(content)
     except ET.ParseError as exc:
@@ -477,7 +572,7 @@ def _fetch_xml(url: str) -> ET.Element | None:
         return None
 
 
-def fetch_feed_items(url: str, limit: int = 20) -> list[dict]:
+def fetch_feed_items(url: str, limit: int | None = 20) -> list[dict]:
     """Fetch an RSS 2.0 or Atom feed and return normalised items."""
     root = _fetch_xml(url)
     if root is None:
@@ -486,11 +581,15 @@ def fetch_feed_items(url: str, limit: int = 20) -> list[dict]:
     for node in root.iter():
         if _local_name(node.tag) not in ("item", "entry"):
             continue
-        title = strip_html(_child_text(node, {"title"}))
-        link = urljoin(url, _feed_link(node))
-        if not title or not link:
+        title = strip_html(_child_text(node, ("title",)))
+        raw_link = _feed_link(node)
+        if not title or not raw_link:
             continue
-        summary = strip_html(_child_text(node, {"description", "summary", "content"}))
+        link = normalize_url(urljoin(url, raw_link))
+        if not link:
+            continue
+        summary = strip_html(_child_text(
+            node, ("description", "summary", "content", "encoded")))
         # CTFtime writeup descriptions are pure boilerplate ("[click on title
         # to read] URL: … Topics: … Rating: … <link>"); strip it, keeping the
         # useful "Topics: …" part. Gated so other feeds are untouched.
@@ -501,14 +600,14 @@ def fetch_feed_items(url: str, limit: int = 20) -> list[dict]:
             summary = re.sub(r"\s*Rating:\s*.*$", "", summary)
             summary = re.sub(r"^https?://\S+$", "", summary.strip()).strip()
         published = _parse_feed_date(
-            _child_text(node, {"pubdate", "published", "updated", "date"}))
+            _child_text(node, ("pubdate", "published", "updated", "date")))
         items.append({
             "title": title,
             "url": link,
             "summary": summary[:400],
             "published": published,
         })
-        if len(items) >= limit:
+        if limit is not None and len(items) >= limit:
             break
     return items
 
@@ -530,16 +629,19 @@ def fetch_ctftime_rss_events() -> list[dict]:
     for node in root.iter():
         if _local_name(node.tag) != "item":
             continue
-        title = strip_html(_child_text(node, {"title"}))
-        start = _parse_ctftime_rss_date(_child_text(node, {"start_date"}))
+        title = strip_html(_child_text(node, ("title",)))
+        start = _parse_ctftime_rss_date(_child_text(node, ("start_date",)))
         if not title or start is None:
             continue
-        finish = _parse_ctftime_rss_date(_child_text(node, {"finish_date"}))
-        ctftime_url = _child_text(node, {"ctftime_url"}) or _feed_link(node)
-        if ctftime_url:
-            ctftime_url = urljoin("https://ctftime.org", ctftime_url)
-        event_url = _child_text(node, {"url"}) or ctftime_url
-        event_id = (_child_text(node, {"guid"}) or ctftime_url or event_url or title)
+        finish = _parse_ctftime_rss_date(_child_text(node, ("finish_date",)))
+        raw_ctftime_url = _child_text(node, ("ctftime_url",)) or _feed_link(node)
+        ctftime_url = (normalize_url(urljoin("https://ctftime.org", raw_ctftime_url))
+                       if raw_ctftime_url else "")
+        event_url = normalize_url(
+            _child_text(node, ("url",)),
+            ctftime_url or CTFTIME_LIST_URL,
+        )
+        event_id = (_child_text(node, ("guid",)) or ctftime_url or event_url or title)
         events.append({
             "id": event_id,
             "title": title,
@@ -547,11 +649,11 @@ def fetch_ctftime_rss_events() -> list[dict]:
             "ctftime_url": ctftime_url,
             "start": start.isoformat(),
             "finish": finish.isoformat() if finish else None,
-            "format": _child_text(node, {"format_text"}),
-            "weight": as_float(_child_text(node, {"weight"})),
-            "restrictions": _child_text(node, {"restrictions"}),
-            "location": _child_text(node, {"location"}),
-            "onsite": _as_bool(_child_text(node, {"onsite"}), False),
+            "format": _child_text(node, ("format_text",)),
+            "weight": as_float(_child_text(node, ("weight",))),
+            "restrictions": _child_text(node, ("restrictions",)),
+            "location": _child_text(node, ("location",)),
+            "onsite": _as_bool(_child_text(node, ("onsite",)), False),
             "prizes": "",
             "_rss_fallback": True,
         })
@@ -574,8 +676,11 @@ def fetch_news_feeds() -> list[dict]:
         keywords = ([str(kw) for kw in raw_keywords if kw]
                     if isinstance(raw_keywords, (list, tuple)) else [])
         limit = max(1, min(50, int(as_float(feed.get("limit"), 15))))
+        # Scan past `limit` when filtering by keywords so matching posts deeper
+        # in a general security blog feed are not dropped before matching.
+        scan_limit = None if keywords else limit
         rows: list[dict] = []
-        for item in fetch_feed_items(url, limit=limit):
+        for item in fetch_feed_items(url, limit=scan_limit):
             haystack = f"{item['title']} {item['summary']}"
             if keywords and not has_keyword(haystack, keywords):
                 continue
@@ -592,6 +697,8 @@ def fetch_news_feeds() -> list[dict]:
                 "live": False,
                 "highlight": has_keyword(haystack, CONFIG["highlight_keywords"]),
             })
+            if len(rows) >= limit:
+                break
         return rows
 
     rows: list[dict] = []
@@ -606,22 +713,112 @@ def fetch_news_feeds() -> list[dict]:
     return rows[:120]
 
 
+def _notify_dbus(title: str, body: str, highlight: bool = False) -> bool:
+    """Send a freedesktop desktop notification over D-Bus via PyGObject/Gio."""
+    try:
+        from gi.repository import Gio, GLib
+    except Exception:
+        return False
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        urgency = GLib.Variant("y", 2 if highlight else 1)
+        params = GLib.Variant(
+            "(susssasa{sv}i)",
+            (
+                "CTF Notifier",
+                0,
+                "dialog-information",
+                title,
+                body,
+                [],
+                {"urgency": urgency},
+                -1,
+            ),
+        )
+        res = bus.call_sync(
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "Notify",
+            params,
+            GLib.VariantType("(u)"),
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        nid = int(res.unpack()[0])
+        if nid > 0:
+            _SENT_NOTIFY_IDS.append(nid)
+            if len(_SENT_NOTIFY_IDS) > 200:
+                del _SENT_NOTIFY_IDS[:-200]
+        return True
+    except Exception as exc:
+        log.debug("D-Bus notify failed: %s", exc)
+        return False
+
+
 def notify(title: str, body: str, highlight: bool = False, url: str | None = None) -> None:
     full_body = body + (f"\n{url}" if url else "")
     urgency = "critical" if highlight else "normal"
-    try:
-        subprocess.run(
-            ["notify-send", "--app-name=CTF Notifier", f"--urgency={urgency}",
-             "--icon=dialog-information", title, full_body],
-            check=False, timeout=10,
-        )
-    except FileNotFoundError:
-        log.warning("notify-send missing (install libnotify-bin). NOTIFY: %s | %s",
-                    title, full_body)
-    except (OSError, subprocess.SubprocessError) as exc:
-        log.warning("notify-send failed (%s). NOTIFY: %s | %s", exc, title, full_body)
+    sent = False
+    notify_bin = shutil.which("notify-send")
+    if notify_bin:
+        try:
+            proc = subprocess.run(
+                [notify_bin, "--app-name=CTF Notifier", f"--urgency={urgency}",
+                 "--icon=dialog-information", "--", title, full_body],
+                check=False, timeout=10,
+            )
+            sent = proc.returncode == 0
+            if not sent:
+                log.debug("notify-send exited with status %s", proc.returncode)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.warning("notify-send failed (%s)", exc)
+    if not sent:
+        sent = _notify_dbus(title, full_body, highlight=highlight)
+    if not sent:
+        if not notify_bin:
+            log.warning("notify-send missing (install libnotify-bin) and D-Bus "
+                        "notification unavailable. NOTIFY: %s | %s",
+                        title, full_body)
+        else:
+            log.warning("desktop notification failed. NOTIFY: %s | %s",
+                        title, full_body)
     log.info("NOTIFY%s: %s | %s", " *" if highlight else "", title, body)
     print(f"[notify]{' *' if highlight else ''} {title} — {body}" + (f" ({url})" if url else ""))
+
+
+def _close_notifications_dbus() -> bool:
+    """Close active notifications over a single D-Bus session connection."""
+    try:
+        from gi.repository import Gio, GLib
+    except Exception:
+        return False
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except Exception as exc:
+        log.debug("D-Bus session unavailable: %s", exc)
+        return False
+    ids = list(dict.fromkeys(_SENT_NOTIFY_IDS)) if _SENT_NOTIFY_IDS else list(range(1, 401))
+    for nid in ids:
+        try:
+            bus.call_sync(
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                "CloseNotification",
+                GLib.Variant("(u)", (int(nid),)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+        except Exception as exc:
+            log.debug("D-Bus CloseNotification failed at id %s: %s", nid, exc)
+            return False
+    _SENT_NOTIFY_IDS.clear()
+    log.info("requested close of %d notification ids via D-Bus", len(ids))
+    return True
 
 
 def clear_notifications() -> None:
@@ -643,12 +840,16 @@ def clear_notifications() -> None:
             return
         log.info("cleared notifications via makoctl")
         return
+    if _close_notifications_dbus():
+        return
     if shutil.which("gdbus"):
-        # No "close all" in the freedesktop spec, so close a range of ids. KDE /
-        # GNOME accept this and dismiss any active popup with a matching id.
-        for i in range(1, 401):
+        # No "close all" in the freedesktop spec, so close known/recent ids.
+        # Abort on the first failure so an unreachable D-Bus doesn't stall.
+        ids = list(dict.fromkeys(_SENT_NOTIFY_IDS)) if _SENT_NOTIFY_IDS else list(range(1, 401))
+        closed = 0
+        for i in ids:
             try:
-                subprocess.run(
+                proc = subprocess.run(
                     ["gdbus", "call", "--session", "--dest",
                      "org.freedesktop.Notifications",
                      "--object-path", "/org/freedesktop/Notifications",
@@ -660,7 +861,14 @@ def clear_notifications() -> None:
             except (OSError, subprocess.SubprocessError) as exc:
                 log.debug("gdbus close failed at id %s: %s", i, exc)
                 break
-        log.info("requested close of notification ids 1..400 via gdbus")
+            if proc.returncode != 0:
+                log.warning("gdbus CloseNotification failed (exit %s); aborting",
+                            proc.returncode)
+                break
+            closed += 1
+        if closed:
+            _SENT_NOTIFY_IDS.clear()
+            log.info("requested close of %d notification ids via gdbus", closed)
         return
     log.warning("no supported notification-clear tool found (dunstctl/makoctl/gdbus)")
 
@@ -668,6 +876,30 @@ def clear_notifications() -> None:
 # -----------------------------------------------------------------------------
 # Sources
 # -----------------------------------------------------------------------------
+_PLACEHOLDER_PRIZES = {
+    "", "-", "\u2013", "\u2014", "?", "n/a", "na", "none", "nil",
+    "no", "no prize", "no prizes", "nothing", "tba", "tbd",
+}
+
+
+def _has_real_prizes(prizes: str) -> bool:
+    cleaned = re.sub(r"[\s.!:;]+$", "", str(prizes or "").strip()).lower()
+    return cleaned not in _PLACEHOLDER_PRIZES
+
+
+def _event_finish(ev: dict, start: datetime) -> datetime | None:
+    finish = parse_iso(ev.get("finish"))
+    if finish is not None:
+        return finish
+    duration = ev.get("duration")
+    if isinstance(duration, dict):
+        days = max(0.0, as_float(duration.get("days")))
+        hours = max(0.0, as_float(duration.get("hours")))
+        if days > 0 or hours > 0:
+            return start + timedelta(days=days, hours=hours)
+    return None
+
+
 def fetch_ctftime_events(start_offset_days: int = 0,
                          allow_rss_fallback: bool = True) -> list[dict]:
     # CTFtime filters on the event start date, so reaching back catches long
@@ -697,7 +929,7 @@ def fetch_ctftime_events(start_offset_days: int = 0,
     try:
         resp = requests.get(
             CONFIG["ctftime_api"],
-            params={"limit": 200, "start": start, "finish": finish},
+            params={"limit": 500, "start": start, "finish": finish},
             headers={"User-Agent": CONFIG["user_agent"]},
             timeout=25,
         )
@@ -745,25 +977,33 @@ def process_ctftime(state: dict) -> list[dict]:
     for ev in events:
         prizes = strip_html(ev.get("prizes") or "")
         title = str(ev.get("title") or "Untitled CTF").strip()
-        url = str(ev.get("url") or ev.get("ctftime_url") or CTFTIME_LIST_URL)
-        ev_id = str(ev.get("id") or ev.get("ctf_id") or url)
+        url = normalize_url(
+            ev.get("url"),
+            normalize_url(ev.get("ctftime_url"), CTFTIME_LIST_URL),
+        )
+        raw_id = ev.get("id") if ev.get("id") is not None else ev.get("ctf_id")
+        ev_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else url
         location = str(ev.get("location") or "").strip()
 
         keyword_hit = has_keyword(f"{title} {prizes}", CONFIG["highlight_keywords"])
+        real_prizes = _has_real_prizes(prizes)
         if CONFIG["require_prizes"]:
-            # Only events that actually advertise a prize/reward.
-            if not prizes:
+            # Only events that actually advertise a concrete prize/reward.
+            if not real_prizes:
                 continue
-        elif not prizes and not keyword_hit:
+        elif not real_prizes and not keyword_hit:
             continue
 
         start = parse_iso(ev.get("start"))
-        finish = parse_iso(ev.get("finish"))
         if start is None:
             continue
+        finish = _event_finish(ev, start)
         if finish is not None and finish < ref:
             # The lookback also returns recently-finished events; they are not
             # notification or menu material.
+            continue
+        if finish is None and start < ref - timedelta(days=2):
+            # Avoid keeping undated historical events stuck as LIVE for weeks.
             continue
 
         live = start <= ref <= finish if finish else start <= ref
@@ -786,6 +1026,7 @@ def process_ctftime(state: dict) -> list[dict]:
 
         rec = seen.setdefault(ev_id, {})
         rec["title"] = title
+        rec["start"] = start.isoformat()
         rec["finish"] = finish.isoformat() if finish else None
 
         if first_run:
@@ -826,16 +1067,17 @@ def process_ctftime(state: dict) -> list[dict]:
                    highlight=highlight, url=url)
             rec["soon"] = True
 
-    # prune entries whose event finished more than 14 days ago
+    # prune entries whose event finished (or started, if undated) >14 days ago
     cutoff = ref - timedelta(days=14)
     for ev_id in list(seen.keys()):
-        fin = parse_iso(seen[ev_id].get("finish"))
-        if fin and fin < cutoff:
+        anchor = parse_iso(seen[ev_id].get("finish")) or parse_iso(seen[ev_id].get("start"))
+        if anchor and anchor < cutoff:
             del seen[ev_id]
 
     # Emit the collected "new event" notifications, capped to avoid a storm.
     cap = max(1, int(as_float(CONFIG.get("max_notifications_per_poll"), 6)))
     if new_notifs:
+        new_notifs.sort(key=lambda n: not n["highlight"])
         if len(new_notifs) <= cap:
             for n in new_notifs:
                 notify(
@@ -890,17 +1132,31 @@ def process_web_watch(state: dict) -> None:
             raw_keywords = []
         keywords = [str(kw) for kw in raw_keywords if kw]
         try:
-            resp = requests.get(url, headers={"User-Agent": CONFIG["user_agent"]},
-                                timeout=25)
+            resp = requests.get(
+                url,
+                headers={"User-Agent": CONFIG["user_agent"]},
+                timeout=25,
+                stream=True,
+            )
         except requests.RequestException as exc:
             log.warning("web-watch fetch failed (%s): %s", url, exc)
             continue
-        if resp.status_code != 200:
-            log.warning("web-watch HTTP %s for %s", resp.status_code, url)
-            continue
+        try:
+            if resp.status_code != 200:
+                log.warning("web-watch HTTP %s for %s", resp.status_code, url)
+                continue
+            raw_bytes = _read_limited_bytes(resp, 5_000_000)
+            if raw_bytes is None:
+                log.warning("web-watch response too large (>5MB), skipped: %s", url)
+                continue
+            encoding = getattr(resp, "encoding", None) or "utf-8"
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
 
-        low = strip_html(resp.text).lower()
-        current = sorted({kw for kw in keywords if kw.lower() in low})
+        visible = strip_html(raw_bytes.decode(encoding, errors="replace"))
+        current = sorted({kw for kw in keywords if has_keyword(visible, [kw])})
         prev = seen_kw.get(url)
         seen_kw[url] = current
 
@@ -908,7 +1164,8 @@ def process_web_watch(state: dict) -> None:
             log.info("web-watch baseline for %s: %s", name, current or "none")
             continue
 
-        new_kw = [k for k in current if k not in prev]
+        prev_lower = {p.lower() for p in prev if isinstance(p, str)}
+        new_kw = [k for k in current if k.lower() not in prev_lower]
         if new_kw:
             notify(f"Update: {name}",
                    "New on the page: " + ", ".join(new_kw) + " — check it now.",
@@ -922,12 +1179,14 @@ def process_web_watch(state: dict) -> None:
 # -----------------------------------------------------------------------------
 def do_poll(icon=None) -> None:
     global LATEST_EVENTS
-    state = load_state()
-    log.info("polling sources...")
-    LATEST_EVENTS = process_ctftime(state)
-    process_web_watch(state)
-    save_state(state)
-    log.info("poll complete: %d reward CTFs tracked", len(LATEST_EVENTS))
+    with POLL_LOCK:
+        state = load_state()
+        log.info("polling sources...")
+        LATEST_EVENTS = process_ctftime(state)
+        process_web_watch(state)
+        save_state(state)
+        tracked = len(LATEST_EVENTS)
+    log.info("poll complete: %d reward CTFs tracked", tracked)
     if icon is not None:
         try:
             icon.menu = build_menu()
@@ -964,29 +1223,35 @@ def create_image():
     d.rounded_rectangle(box(2, 2, 62, 62), radius=13 * S, fill=(22, 25, 31, 255))
     # little red flag on a yellow pole (matches the app theme)
     d.rectangle(box(19, 11, 22, 53), fill=(255, 210, 63, 255))
-    d.polygon([(v * S) for v in (22, 13, 50, 21, 22, 35)], fill=(255, 90, 90, 255))
+    d.polygon(
+        [(22 * S, 13 * S), (50 * S, 21 * S), (22 * S, 35 * S)],
+        fill=(255, 90, 90, 255),
+    )
     # base
     d.rounded_rectangle(box(14, 50, 32, 54), radius=2 * S, fill=(255, 210, 63, 255))
-    return img.resize((64, 64), Image.LANCZOS)
+    resample = getattr(Image, "Resampling", Image).LANCZOS
+    return img.resize((64, 64), resample)
 
 
 def build_menu():
     import pystray
+    with POLL_LOCK:
+        events_snapshot = list(LATEST_EVENTS)
     items = [
         pystray.MenuItem("CTF Notifier", None, enabled=False),
         pystray.Menu.SEPARATOR,
     ]
-    if LATEST_EVENTS:
-        live_n = sum(1 for ev in LATEST_EVENTS
+    if events_snapshot:
+        live_n = sum(1 for ev in events_snapshot
                      if "LIVE NOW" in ev.get("menu_label", ""))
         items.append(pystray.MenuItem(
-            f"Reward CTFs — {len(LATEST_EVENTS)} upcoming"
+            f"Reward CTFs — {len(events_snapshot)} upcoming"
             + (f", {live_n} live" if live_n else ""), None, enabled=False))
-        for ev in LATEST_EVENTS[:12]:
+        for ev in events_snapshot[:12]:
             url = ev["url"]
             items.append(pystray.MenuItem(
                 ev["menu_label"],
-                (lambda _icon, _item, u=url: webbrowser.open(u)),
+                (lambda _icon, _item, u=url: safe_open_url(u)),
             ))
     else:
         items.append(pystray.MenuItem("(no reward CTFs found yet)", None, enabled=False))
@@ -994,11 +1259,15 @@ def build_menu():
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Browse all CTFs…", lambda _i, _it: open_gui_process()),
         pystray.MenuItem("Check now", lambda _i, _it: WAKE.set()),
-        pystray.MenuItem("Clear all notifications", lambda _i, _it: clear_notifications()),
+        pystray.MenuItem(
+            "Clear all notifications",
+            lambda _i, _it: threading.Thread(
+                target=clear_notifications, daemon=True).start(),
+        ),
         pystray.MenuItem("Open CTFtime list",
-                         lambda _i, _it: webbrowser.open(CTFTIME_LIST_URL)),
+                         lambda _i, _it: safe_open_url(CTFTIME_LIST_URL)),
         pystray.MenuItem("Open The Gauntlet",
-                         lambda _i, _it: webbrowser.open(GAUNTLET_URL)),
+                         lambda _i, _it: safe_open_url(GAUNTLET_URL)),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Quit", lambda icon, _it: (STOP.set(), WAKE.set(), icon.stop())),
     ]
@@ -1007,6 +1276,7 @@ def build_menu():
 
 def run_tray() -> bool:
     """Return True if the tray ran, False if it could not start (caller falls back)."""
+    global _ACTIVE_ICON
     try:
         import pystray
     except Exception as exc:
@@ -1015,14 +1285,19 @@ def run_tray() -> bool:
     try:
         icon = pystray.Icon("ctf-notifier", create_image(), "CTF Notifier")
         icon.menu = build_menu()
+        _ACTIVE_ICON = icon
 
         def setup(icon):
             icon.visible = True
             threading.Thread(target=poll_loop, args=(icon,), daemon=True).start()
 
-        icon.run(setup=setup)
+        try:
+            icon.run(setup=setup)
+        finally:
+            _ACTIVE_ICON = None
         return True
     except Exception as exc:
+        _ACTIVE_ICON = None
         log.warning("tray failed to start (%s) — falling back to headless", exc)
         return False
 
@@ -1072,22 +1347,36 @@ def build_browser_data(start_offset_days: int | None = None):
     if start_offset_days is None:
         start_offset_days = max(
             0, int(as_float(CONFIG.get("active_lookback_days"), 30)))
-    events = fetch_ctftime_events(start_offset_days=start_offset_days)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ev_future = pool.submit(
+            fetch_ctftime_events, start_offset_days=start_offset_days)
+        news_future = pool.submit(fetch_news_feeds)
+        events = ev_future.result()
+        news_rows = news_future.result()
+
     ref = now_utc()
     active, finished_now = [], []
     for ev in events:
         start = parse_iso(ev.get("start"))
-        finish = parse_iso(ev.get("finish"))
         if start is None:
             continue
+        finish = _event_finish(ev, start)
         prizes = strip_html(ev.get("prizes") or "")
+        real_prizes = _has_real_prizes(prizes)
         title = str(ev.get("title") or "Untitled").strip()
         keyword = has_keyword(f"{title} {prizes}", CONFIG["highlight_keywords"])
         onsite = _as_bool(ev.get("onsite"), False)
+        url = normalize_url(
+            ev.get("url"),
+            normalize_url(ev.get("ctftime_url"), CTFTIME_LIST_URL),
+        )
+        raw_id = ev.get("id") if ev.get("id") is not None else ev.get("ctf_id")
+        ev_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else url
         row = {
+            "id": ev_id,
             "source": "CTFtime",
             "title": title,
-            "url": str(ev.get("url") or ev.get("ctftime_url") or CTFTIME_LIST_URL),
+            "url": url,
             "start": format_utc(start, include_tz=False),
             "start_iso": start.isoformat(),
             "prizes": prizes or "TBD",
@@ -1096,14 +1385,18 @@ def build_browser_data(start_offset_days: int | None = None):
             "restrictions": str(ev.get("restrictions") or ""),
             "location": str(ev.get("location") or ""),
             "online": not onsite,
-            "reward": bool(prizes) or keyword,
+            "reward": real_prizes or keyword,
             "highlight": keyword,
             "finish_iso": finish.isoformat() if finish else None,
+            "rss_fallback": bool(ev.get("_rss_fallback")),
         }
         if finish is not None and finish < ref:
             row.update(status="FINISHED", live=False,
                        when=humanize_delta(finish, ref), sort=finish.timestamp())
             finished_now.append(row)
+        elif finish is None and start < ref - timedelta(days=2):
+            # Undated historical event from the lookback window; skip.
+            continue
         else:
             live = (start <= ref <= finish) if finish else (start <= ref)
             row.update(status="LIVE" if live else "UPCOMING", live=live,
@@ -1115,10 +1408,13 @@ def build_browser_data(start_offset_days: int | None = None):
     for site in CONFIG.get("sites", []):
         if not isinstance(site, dict) or not site.get("url"):
             continue
+        site_url = normalize_url(site.get("url"))
+        if not site_url:
+            continue
         active.append({
             "source": str(site.get("source") or "Site"),
-            "title": str(site.get("name") or site["url"]),
-            "url": str(site["url"]),
+            "title": str(site.get("name") or site_url),
+            "url": site_url,
             "status": "SITE", "when": "—", "start": "", "start_iso": None,
             "prizes": str(site.get("note") or "open in browser"), "format": "site",
             "weight": 0.0, "restrictions": "", "location": "", "online": True,
@@ -1129,21 +1425,28 @@ def build_browser_data(start_offset_days: int | None = None):
     # merge freshly-finished into the cache; prune anything finished >24h ago
     archive = load_archive()
     for row in finished_now:
-        archive[row["url"]] = row
+        archive_key = str(row.get("id") or row["url"])
+        # Drop legacy URL-keyed entry for the same event so it isn't duplicated.
+        if archive_key != row["url"]:
+            old = archive.get(row["url"])
+            if isinstance(old, dict) and old.get("title") == row["title"]:
+                archive.pop(row["url"], None)
+        archive[archive_key] = row
     cutoff = ref - timedelta(hours=24)
-    for url in list(archive):
-        fin = parse_iso(archive[url].get("finish_iso"))
+    for key in list(archive):
+        fin = parse_iso(archive[key].get("finish_iso"))
         if fin is None or fin < cutoff:
-            del archive[url]
+            del archive[key]
     save_archive(archive)
 
     archive_rows = []
-    for url, row in archive.items():
+    for key, row in archive.items():
         fin = parse_iso(row.get("finish_iso"))
         row = dict(row)
-        row["url"] = str(row.get("url") or url)
+        row["url"] = normalize_url(row.get("url"), normalize_url(key, CTFTIME_LIST_URL))
         row["source"] = str(row.get("source") or "CTFtime")
         row["title"] = str(row.get("title") or "Untitled")
+        row["start"] = str(row.get("start") or "")
         row["prizes"] = str(row.get("prizes") or "TBD")
         row["format"] = str(row.get("format") or "")
         row["restrictions"] = str(row.get("restrictions") or "")
@@ -1151,13 +1454,17 @@ def build_browser_data(start_offset_days: int | None = None):
         row["online"] = _as_bool(row.get("online"), True)
         row["weight"] = as_float(row.get("weight"))
         row["highlight"] = bool(row.get("highlight"))
+        row["reward"] = bool(
+            row.get("reward")
+            or _has_real_prizes(row["prizes"])
+            or row["highlight"]
+        )
         row["status"] = "FINISHED"
         row["live"] = False
         row["when"] = humanize_delta(fin, ref) if fin else "—"
         row["sort"] = fin.timestamp() if fin else 0.0
         archive_rows.append(row)
     archive_rows.sort(key=lambda r: r["sort"], reverse=True)
-    news_rows = fetch_news_feeds()
     return active, archive_rows, news_rows
 
 
@@ -1181,13 +1488,17 @@ def run_gui() -> int:
     root.title("CTF Notifier — Global CTF / Event Browser")
     root.geometry("1280x740")
     root.minsize(960, 620)
-    icon_path = Path(__file__).with_name("icon.png")
-    if icon_path.exists():
-        try:
-            root._app_icon = tk.PhotoImage(file=str(icon_path))  # keep a ref
-            root.iconphoto(True, root._app_icon)
-        except Exception as exc:
-            log.debug("could not set window icon: %s", exc)
+    for icon_path in (
+        Path(__file__).with_name("icon.png"),
+        Path("/usr/share/icons/hicolor/256x256/apps/ctf-notifier.png"),
+    ):
+        if icon_path.exists():
+            try:
+                root._app_icon = tk.PhotoImage(file=str(icon_path))  # keep a ref
+                root.iconphoto(True, root._app_icon)
+                break
+            except Exception as exc:
+                log.debug("could not set window icon from %s: %s", icon_path, exc)
 
     # --- palette & typography -------------------------------------------------
     # Refined version of the original black/red/yellow theme: deep charcoal
@@ -1220,8 +1531,8 @@ def run_gui() -> int:
     style = ttk.Style(root)
     try:
         style.theme_use("clam")
-    except tk.TclError:
-        pass
+    except tk.TclError as exc:
+        log.debug("clam ttk theme unavailable; using default (%s)", exc)
     style.configure(".", background=BG, foreground=FG, fieldbackground=SURFACE2,
                     bordercolor=BORDER, font=base_font)
     style.configure("TFrame", background=BG)
@@ -1293,7 +1604,7 @@ def run_gui() -> int:
     }
 
     store = {"active": [], "archive": [], "news": [], "loading": False,
-             "updated": "", "current": "active",
+             "loaded_once": False, "updated": "", "current": "active",
              "sort": {"active": ["start", False], "archive": ["start", True],
                       "news": ["when", True]},
              "urls": {"active": {}, "archive": {}, "news": {}},
@@ -1305,7 +1616,7 @@ def run_gui() -> int:
     def fmt_duration(delta) -> str:
         secs = int(abs(delta.total_seconds()))
         if secs < 60:
-            return "now"
+            return "<1m"
         days, rem = divmod(secs, 86400)
         hours, rem = divmod(rem, 3600)
         mins = rem // 60
@@ -1367,7 +1678,8 @@ def run_gui() -> int:
     tk.Label(search_wrap, text="⌕", bg=SURFACE2, fg=MUTED,
              font=(F, 13)).pack(side="left", padx=(9, 0))
     PLACEHOLDER = "Search title, prizes, source…"
-    search_state = {"placeholder": True}
+    search_state = {"placeholder": True, "last_query": ""}
+    filter_after = {"id": None}
     search_entry = tk.Entry(search_wrap, bg=SURFACE2, fg=MUTED, font=base_font,
                             relief="flat", bd=0, highlightthickness=0,
                             insertbackground=RED, width=34)
@@ -1391,18 +1703,31 @@ def run_gui() -> int:
 
     def set_placeholder():
         search_state["placeholder"] = True
+        search_state["last_query"] = ""
         search_entry.delete(0, "end")
         search_entry.insert(0, PLACEHOLDER)
         search_entry.configure(fg=MUTED)
         show_search_clear()
 
     def clear_search(focus=True):
-        search_entry.delete(0, "end")
-        search_state["placeholder"] = False
-        search_entry.configure(fg=FG)
+        if filter_after["id"]:
+            root.after_cancel(filter_after["id"])
+            filter_after["id"] = None
         if focus:
+            search_entry.delete(0, "end")
+            search_state["placeholder"] = False
+            search_state["last_query"] = ""
+            search_entry.configure(fg=FG)
             search_entry.focus_set()
-        show_search_clear()
+            show_search_clear()
+        elif root.focus_get() == search_entry:
+            search_entry.delete(0, "end")
+            search_state["placeholder"] = False
+            search_state["last_query"] = ""
+            search_entry.configure(fg=FG)
+            show_search_clear()
+        else:
+            set_placeholder()
         apply_filter()
 
     def on_search_focus_in(_event=None):
@@ -1474,10 +1799,15 @@ def run_gui() -> int:
     make_chip("online", "Online only")
 
     def clear_filters():
+        if filter_after["id"]:
+            root.after_cancel(filter_after["id"])
+            filter_after["id"] = None
         filter_state.update(reward=False, live=False, online=False)
         refresh_chips()
         source_var.set("All sources")
         search_entry.delete(0, "end")
+        if root.focus_get() == search_entry:
+            root.focus_set()
         set_placeholder()
         apply_filter()
 
@@ -1494,12 +1824,12 @@ def run_gui() -> int:
     paned.pack(fill="both", expand=True, padx=16, pady=(0, 10))
 
     notebook = ttk.Notebook(paned)
-    paned.add(notebook, stretch="always")
+    paned.add(notebook, stretch="always", minsize=220)
     frames, trees, empty_labels = {}, {}, {}
 
     detail = tk.Frame(paned, bg=SURFACE, highlightbackground=BORDER,
                       highlightthickness=1)
-    paned.add(detail, stretch="never")
+    paned.add(detail, stretch="never", minsize=120)
     det_left = tk.Frame(detail, bg=SURFACE)
     det_left.pack(side="left", fill="both", expand=True, padx=16, pady=12)
     badge_row = tk.Frame(det_left, bg=SURFACE)
@@ -1544,7 +1874,7 @@ def run_gui() -> int:
 
     def open_detail_url():
         if detail_url["url"]:
-            webbrowser.open(detail_url["url"])
+            safe_open_url(detail_url["url"])
 
     def copy_detail_url():
         if detail_url["url"]:
@@ -1604,8 +1934,30 @@ def run_gui() -> int:
             spin()
 
     # --- sorting / filtering -----------------------------------------------------
+    STATUS_ORDER = {"LIVE": 0, "UPCOMING": 1, "FINISHED": 2, "SITE": 3}
+
+    def row_start_dt(row):
+        dt = parse_iso(row.get("start_iso"))
+        if dt is None and row.get("start"):
+            try:
+                dt = datetime.strptime(str(row["start"]), "%Y-%m-%d %H:%M")
+                dt = dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                dt = None
+        return dt
+
     def sort_key(col):
-        if col in ("sort", "start", "when", "status"):
+        if col == "status":
+            return lambda r: (
+                STATUS_ORDER.get(str(r.get("status") or ""), 99),
+                as_float(r.get("sort")),
+            )
+        if col == "start":
+            def _start_ts(r):
+                dt = row_start_dt(r)
+                return dt.timestamp() if dt is not None else as_float(r.get("sort"))
+            return _start_ts
+        if col in ("sort", "when"):
             return lambda r: as_float(r.get("sort"))
         if col == "weight":
             return lambda r: as_float(r.get("weight"))
@@ -1613,7 +1965,15 @@ def run_gui() -> int:
 
     def apply_sort(key):
         col, desc = store["sort"][key]
-        store[key].sort(key=sort_key(col), reverse=desc)
+        rows = store[key]
+        if key == "active" and col in ("start", "when", "weight", "status"):
+            # Keep SITE bookmarks below real CTF events regardless of direction.
+            events_only = [r for r in rows if r.get("status") != "SITE"]
+            sites_only = [r for r in rows if r.get("status") == "SITE"]
+            events_only.sort(key=sort_key(col), reverse=desc)
+            store[key] = events_only + sites_only
+        else:
+            rows.sort(key=sort_key(col), reverse=desc)
 
     def refresh_headings(key=None):
         for k in ([key] if key else TAB_DEFS):
@@ -1658,7 +2018,7 @@ def run_gui() -> int:
             out.append(r)
         return out
 
-    def row_tags(r, idx, key):
+    def row_tags(r, idx, key) -> list[str]:
         stripe = "odd" if idx % 2 else "even"
         if key == "news":
             color = "star" if r.get("highlight") else "site"
@@ -1673,19 +2033,10 @@ def run_gui() -> int:
         elif r.get("reward"):
             color = "reward"
         else:
-            return (stripe,)  # plain row: default foreground from the Treeview style
-        return (stripe, color)
+            return [stripe]  # plain row: default foreground from the Treeview style
+        return [stripe, color]
 
     # --- detail panel -------------------------------------------------------------
-    def row_start_dt(row):
-        dt = parse_iso(row.get("start_iso"))
-        if dt is None and row.get("start"):
-            try:
-                dt = datetime.strptime(str(row["start"]), "%Y-%m-%d %H:%M")
-                dt = dt.replace(tzinfo=timezone.utc)
-            except ValueError:
-                dt = None
-        return dt
 
     def update_detail(key=None):
         key = key or store["current"]
@@ -1804,13 +2155,27 @@ def run_gui() -> int:
                 return k
         return store["current"]
 
+    EMPTY_TAB_MSG = {
+        "active": "No active events available right now.",
+        "archive": "No events finished in the last 24 hours.",
+        "news": "No community posts available right now.",
+    }
+
+    def row_identity(row: dict | None) -> tuple[str, str, str] | None:
+        if not isinstance(row, dict):
+            return None
+        return (
+            str(row.get("url") or ""),
+            str(row.get("title") or ""),
+            str(row.get("start_iso") or row.get("published") or ""),
+        )
+
     def populate(key):
         tree = trees[key]
         sel = tree.selection()
-        prev_url = None
-        if sel:
-            prev_url = store["urls"][key].get(sel[0])
-        yfrac = tree.yview()[0] if tree.get_children() else 0.0
+        prev_id = row_identity(store["rows"][key].get(sel[0])) if sel else None
+        prev_count = len(tree.get_children())
+        yfrac = tree.yview()[0] if prev_count else 0.0
         tree.delete(*tree.get_children())
         store["urls"][key].clear()
         store["rows"][key].clear()
@@ -1841,31 +2206,40 @@ def run_gui() -> int:
         if rows:
             empty_labels[key].place_forget()
             target = None
-            if prev_url:
-                for iid, url in store["urls"][key].items():
-                    if url == prev_url:
+            if prev_id:
+                for iid, r in store["rows"][key].items():
+                    if row_identity(r) == prev_id:
                         target = iid
                         break
             if target is None:
                 target = "0"
             tree.selection_set(target)
             tree.focus(target)
-            if prev_url and target != "0":
+            if prev_id and target != "0" and prev_count == len(rows):
                 tree.yview_moveto(yfrac)
-            else:
-                tree.yview_moveto(0.0)
+            tree.see(target)
         else:
-            empty_labels[key].configure(
-                text="No events match your filters.\n"
-                     "Try a different search — or clear the filters above.")
+            if not store["loaded_once"]:
+                msg = "Loading events…"
+            elif not store[key]:
+                msg = EMPTY_TAB_MSG[key]
+            else:
+                msg = ("No events match your filters.\n"
+                       "Try a different search — or clear the filters above.")
+            empty_labels[key].configure(text=msg)
             empty_labels[key].place(relx=0.5, rely=0.42, anchor="center")
 
         if key == store["current"]:
             update_detail(key)
-            total = len(store[key])
-            where = store["updated"] + "  ·  " if store["updated"] else ""
-            set_status(f"{where}Showing {len(rows)} of {total} in {label_txt}"
-                       if rows else "Nothing matches the current filters")
+            if not store["loading"]:
+                total = len(store[key])
+                where = store["updated"] + "  ·  " if store["updated"] else ""
+                if rows:
+                    set_status(f"{where}Showing {len(rows)} of {total} in {label_txt}")
+                elif not store[key]:
+                    set_status(f"{where}{EMPTY_TAB_MSG[key]}")
+                else:
+                    set_status(f"{where}Nothing matches the current filters")
 
     def update_stats():
         active = store["active"]
@@ -1887,14 +2261,19 @@ def run_gui() -> int:
         show_search_clear()
         update_detail(store["current"])
 
-    filter_after = {"id": None}
-
     def schedule_filter():
         if filter_after["id"]:
             root.after_cancel(filter_after["id"])
         filter_after["id"] = root.after(180, apply_filter)
 
-    search_entry.bind("<KeyRelease>", lambda _e: (show_search_clear(), schedule_filter()))
+    def on_search_key(_event=None):
+        show_search_clear()
+        q = search_query()
+        if q != search_state["last_query"]:
+            search_state["last_query"] = q
+            schedule_filter()
+
+    search_entry.bind("<KeyRelease>", on_search_key)
 
     def open_selected(key, iid=None):
         tree = trees[key]
@@ -1905,7 +2284,7 @@ def run_gui() -> int:
             return
         url = store["urls"][key].get(iid)
         if url:
-            webbrowser.open(url)
+            safe_open_url(url)
 
     def copy_selected(key, iid=None, what="url"):
         tree = trees[key]
@@ -1980,6 +2359,7 @@ def run_gui() -> int:
                   lambda e, k=key, t=tree: open_selected(k, t.identify_row(e.y)))
         tree.bind("<Return>", lambda _e, k=key: open_selected(k))
         tree.bind("<Control-c>", lambda _e, k=key: copy_selected(k))
+        tree.bind("<Control-C>", lambda _e, k=key: copy_selected(k))
         tree.bind("<Button-3>",
                   lambda e, k=key, t=tree: show_context_menu(e, k, t))
         # Selection events also fire for hidden tabs during populate(); only
@@ -1997,14 +2377,21 @@ def run_gui() -> int:
     def on_tab_changed(_event=None):
         store["current"] = current_key()
         update_detail()
+        if store["loading"]:
+            return
         key = store["current"]
         rows = filter_rows(store[key], key)
-        set_status(f"Showing {len(rows)} of {len(store[key])} in {TAB_DEFS[key][0]}"
-                   if rows else "Nothing matches the current filters")
+        label_txt = TAB_DEFS[key][0].replace(" (24h)", "")
+        where = store["updated"] + "  ·  " if store["updated"] else ""
+        if rows:
+            set_status(f"{where}Showing {len(rows)} of {len(store[key])} in {label_txt}")
+        elif not store[key]:
+            set_status(f"{where}{EMPTY_TAB_MSG[key]}")
+        else:
+            set_status(f"{where}Nothing matches the current filters")
 
     notebook.bind("<<NotebookTabChanged>>", on_tab_changed)
     source_combo.bind("<<ComboboxSelected>>", lambda _e: apply_filter())
-    refresh_btn.configure(command=lambda: load_async())
 
     # --- loading ------------------------------------------------------------------------
     def set_loading(on):
@@ -2017,6 +2404,9 @@ def run_gui() -> int:
         else:
             refresh_btn.configure(state="normal", text="↻  Refresh", bg=RED,
                                   fg="#ffffff", activebackground="#e04444")
+            if spinner_state["after"] is not None:
+                root.after_cancel(spinner_state["after"])
+                spinner_state["after"] = None
             spinner_lbl.configure(text="")
 
     def load_async():
@@ -2034,8 +2424,11 @@ def run_gui() -> int:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    refresh_btn.configure(command=load_async)
+
     def on_loaded(data):
         set_loading(False)
+        store["loaded_once"] = True
         if data is None:
             set_status("⚠ Load failed — check your connection and press Refresh "
                        "(see log for details)", colour=AMBER)
@@ -2046,7 +2439,7 @@ def run_gui() -> int:
             apply_sort(key)
         sources = sorted({str(r.get("source")) for r in active + archive + news
                           if r.get("source")})
-        values = ["All sources"] + sources
+        values = ["All sources", *sources]
         source_combo["values"] = values
         if source_var.get() not in values:
             source_var.set("All sources")
@@ -2056,9 +2449,26 @@ def run_gui() -> int:
         rows = filter_rows(store[key], key)
         live_n = sum(1 for r in active if r.get("live"))
         reward_n = sum(1 for r in active if r.get("reward"))
-        set_status(f"{store['updated']}  ·  Showing {len(rows)} of {len(store[key])}"
-                   f"  ·  {len(active)} active · {live_n} live · {reward_n} rewards"
-                   f" · {len(news)} news posts")
+        ctftime_rows = [r for r in active if r.get("source") == "CTFtime"]
+        using_rss = any(r.get("rss_fallback") for r in ctftime_rows)
+        if not ctftime_rows and not archive:
+            set_status(
+                f"{store['updated']}  ·  ⚠ CTFtime unreachable — showing bookmarks only"
+                f" · {len(news)} news posts",
+                colour=AMBER,
+            )
+        elif using_rss:
+            set_status(
+                f"{store['updated']}  ·  CTFtime RSS fallback (prizes unavailable)"
+                f"  ·  Showing {len(rows)} of {len(store[key])} · {len(news)} news posts",
+                colour=AMBER,
+            )
+        else:
+            set_status(
+                f"{store['updated']}  ·  Showing {len(rows)} of {len(store[key])}"
+                f"  ·  {len(active)} active · {live_n} live · {reward_n} rewards"
+                f" · {len(news)} news posts"
+            )
 
     def poll_load_results():
         while True:
@@ -2080,7 +2490,16 @@ def run_gui() -> int:
         search_entry.focus_set()
         search_entry.select_range(0, "end")
 
+    def copy_from_root(_event=None):
+        if root.focus_get() == search_entry:
+            return None
+        copy_selected(store["current"])
+        return "break"
+
     root.bind("<Control-f>", lambda _e: focus_search())
+    root.bind("<Control-F>", lambda _e: focus_search())
+    root.bind("<Control-c>", copy_from_root)
+    root.bind("<Control-C>", copy_from_root)
     root.bind("<Escape>", lambda _e: clear_search(focus=False))
 
     refresh_min = max(1, int(as_float(CONFIG.get("gui_refresh_min"), 10)))
@@ -2089,6 +2508,10 @@ def run_gui() -> int:
         load_async()
         root.after(refresh_min * 60_000, auto_refresh)
 
+    def tick_detail():
+        update_detail()
+        root.after(30_000, tick_detail)
+
     # centre on screen
     root.update_idletasks()
     try:
@@ -2096,20 +2519,37 @@ def run_gui() -> int:
         x = max(0, (root.winfo_screenwidth() - w) // 2)
         y = max(0, (root.winfo_screenheight() - h) // 2)
         root.geometry(f"+{x}+{y}")
-    except tk.TclError:
-        pass
+    except tk.TclError as exc:
+        log.debug("could not centre window: %s", exc)
 
     load_async()
     root.after(100, poll_load_results)
+    root.after(30_000, tick_detail)
     root.after(refresh_min * 60_000, auto_refresh)
     root.mainloop()
     return 0
 
+
 def open_gui_process() -> None:
+    _GUI_PROCS[:] = [proc for proc in _GUI_PROCS if proc.poll() is None]
     try:
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--gui"])
-    except Exception as exc:
+        _GUI_PROCS.append(
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "--gui"])
+        )
+    except OSError as exc:
         log.error("could not launch GUI window: %s", exc)
+
+
+def _handle_terminate(signum, _frame) -> None:
+    log.info("received signal %s; shutting down", signum)
+    STOP.set()
+    WAKE.set()
+    icon = _ACTIVE_ICON
+    if icon is not None:
+        try:
+            icon.stop()
+        except Exception as exc:
+            log.debug("could not stop tray icon cleanly: %s", exc)
 
 
 # -----------------------------------------------------------------------------
@@ -2128,6 +2568,9 @@ def main() -> int:
     setup_logging()
     log.info("CTF Notifier starting (state: %s)", STATE_DIR)
 
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_terminate)
+
     if args.test_notify:
         notify("CTF Notifier test", "If you can see this, notifications work.",
                highlight=False, url=CTFTIME_LIST_URL)
@@ -2144,8 +2587,8 @@ def main() -> int:
         do_poll(None)
         return 0
 
-    no_display = not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-    if args.headless or no_display:
+    has_display = any(os.environ.get(var) for var in ("DISPLAY", "WAYLAND_DISPLAY"))
+    if args.headless or not has_display:
         if not args.headless:
             log.info("no DISPLAY/WAYLAND — running headless")
         poll_loop(None)

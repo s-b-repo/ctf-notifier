@@ -7,6 +7,6 @@ Comment=Browse active CTFs worldwide and get reward alerts
 Exec=/usr/bin/ctf-notifier --gui
 Icon=ctf-notifier
 Terminal=false
-Categories=Network;Security;
+Categories=System;Security;
 Keywords=CTF;security;hacking;OSCP;capture the flag;
 StartupNotify=true

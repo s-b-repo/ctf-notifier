@@ -20,6 +20,6 @@ pkgname = ctf-notifier
 	depends = tk
 	depends = libnotify
 	depends = libappindicator-gtk3
+	makedepends = git
 	makedepends = python-pillow
 	optdepends = gnome-shell-extension-appindicator: display the tray icon on GNOME
-	optdepends = libnotify: desktop popup notifications

@@ -4,7 +4,7 @@
 pkgname=ctf-notifier
 pkgver=0.2.0
 pkgrel=1
-pkgdesc="System-tray notifier and browser for CTFs with prizes, vouchers and other rewards"
+pkgdesc="system-tray notifier and browser for CTFs with prizes, vouchers and other rewards"
 arch=('any')
 url="https://github.com/s-b-repo/ctf-notifier"
 license=('MIT')
@@ -20,11 +20,11 @@ depends=(
     'libappindicator-gtk3'
 )
 makedepends=(
+    'git'
     'python-pillow'
 )
 optdepends=(
     'gnome-shell-extension-appindicator: display the tray icon on GNOME'
-    'libnotify: desktop popup notifications'
 )
 install="ctf-notifier.install"
 source=(

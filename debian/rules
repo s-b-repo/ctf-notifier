@@ -3,6 +3,10 @@
 %:
 	dh $@
 
+override_dh_auto_clean:
+	rm -f icon.png
+	dh_auto_clean
+
 override_dh_auto_build:
 	python3 make_icon.py
 	desktop-file-validate packaging/linux/ctf-notifier.desktop || true
@@ -28,8 +32,6 @@ override_dh_auto_install:
 
 	install -Dm0644 README.md \
 		debian/ctf-notifier/usr/share/doc/ctf-notifier/README.md
-	install -Dm0644 LICENSE \
-		debian/ctf-notifier/usr/share/doc/ctf-notifier/copyright
 
 override_dh_installsystemduser:
 	dh_installsystemduser --no-enable --no-start --no-restart-on-upgrade

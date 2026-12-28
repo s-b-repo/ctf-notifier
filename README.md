@@ -76,6 +76,7 @@ virtualenv, installs Python deps, generates the app icon, and sets up:
 
 - a **Desktop icon** ("CTF Notifier") and an **Applications-menu entry** —
   double-click either to open the GUI browser, like a normal desktop app;
+- a **CLI launcher** at `~/.local/bin/ctf-notifier`;
 - a **login autostart** entry for the background tray notifier.
 
 The source installer needs passwordless `sudo` to install desktop/tray system
@@ -228,7 +229,8 @@ Manual source install:
 ```bash
 rm -f "$HOME/.config/autostart/ctf-notifier.desktop" \
       "$HOME/.local/share/applications/ctf-notifier.desktop" \
-      "$HOME/Desktop/CTF Notifier.desktop"
+      "$HOME/Desktop/CTF Notifier.desktop" \
+      "$HOME/.local/bin/ctf-notifier"
 rm -rf ~/.local/share/ctf-notifier
 # then delete the cloned repo folder (and its .venv)
 ```
